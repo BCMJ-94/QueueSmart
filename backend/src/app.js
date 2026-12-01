@@ -11,6 +11,8 @@ import { openDatabase } from './db.js'
 import { createProfileService } from './profileService.js'
 import { createServiceService } from './serviceService.js';
 import { createServiceRoutes } from './serviceRoutes.js';
+import { createReportService, ReportError } from './reportService.js'
+import { createReportRoutes } from './reportRoutes.js'
 
 // Allows the front end when it is served from any localhost port
 // (VS Code Live Server, npx serve, etc.) plus an optional configured origin.
@@ -18,7 +20,7 @@ const LOCAL_ORIGIN = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/
 
 // db defaults to a fresh in-memory database (like createProfileService), so callers that only
 // need part of the app, such as the tests, don't have to open one. server.js always passes its own.
-export function createApp({ authService, db = openDatabase(':memory:'), serviceService = createServiceService(db), queueService, frontendOrigin, notificationService = createNotificationService({ db }), historyService = createHistoryService({ db }) } = {}) {
+export function createApp({ authService, db = openDatabase(':memory:'), serviceService = createServiceService(db), queueService, frontendOrigin, notificationService = createNotificationService({ db }), historyService = createHistoryService({ db }), reportService = createReportService({ db }) } = {}) {
   if (!authService) {
     throw new Error('An authentication service is required.')
   }
@@ -88,6 +90,9 @@ export function createApp({ authService, db = openDatabase(':memory:'), serviceS
   // ---------- Notifications and history ----------
   app.use('/api', createNotificationHistoryRoutes({ notificationService, historyService, requireAuth }))
 
+  // ---------- Reporting module (administrators only) ----------
+  app.use('/api/reports', createReportRoutes({ reportService, requireAuth }))
+
   // Queue module routes can use these same service instances so queue events
   // create durable-for-this-process history and notifications.
 
@@ -100,7 +105,7 @@ export function createApp({ authService, db = openDatabase(':memory:'), serviceS
       return next(error)
     }
 
-    if (error instanceof AuthError || error instanceof QueueError) {
+    if (error instanceof AuthError || error instanceof QueueError || error instanceof ReportError) {
       return response.status(error.status).json({
         message: error.message,
         ...(error.errors ? { errors: error.errors } : {}),
