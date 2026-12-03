@@ -50,3 +50,50 @@ Bad filters return `400 { message, errors }`. Add `format=csv` to download the r
 for example `GET /api/reports/stats?from=2026-11-16&to=2026-11-27&format=csv`.
 
 Wait time is measured from when a person joined the queue (`QueueEntry.join_time`) to their `Served` row in `History`.
+
+## Admin reports, PDF export, and demo data (Member 2)
+
+The admin Reports page is available in the frontend navigation after an administrator signs in. It supports Users, Services, and Statistics reports, with optional start date, end date, and service filters.
+
+Report endpoints (administrator authentication required):
+
+- `GET /api/reports/users?from=YYYY-MM-DD&to=YYYY-MM-DD&serviceId=<id>`
+- `GET /api/reports/services?...`
+- `GET /api/reports/stats?...`
+- Add `format=csv` or `format=pdf` to download an export. The default is JSON.
+
+PDF generation uses PDFKit and is shared by all three report types through `src/reportPdf.js`.
+
+### Install and seed demo data
+
+From the `backend` directory:
+
+```bash
+npm install
+npm run seed
+npm test
+```
+
+`npm run seed` inserts demo-only users, services, queue entries, and matching History rows. It can be run more than once; it replaces its own `demo-*` records and leaves unrelated records alone.
+
+Demo sign-in accounts:
+
+- Administrator: `admin.demo@queuesmart.test` / `DemoAdmin123!`
+- User: `ava.demo@queuesmart.test` / `DemoUser123!`
+
+These credentials are for local coursework demonstrations only. Do not use them in a deployed environment.
+
+The seed script detects optional `QueueEntry.served_at` and `QueueEntry.left_at` columns, so it will populate those fields if the Smart Wait Time work adds them.
+
+### PDF screenshot for the assignment document
+
+1. Start the backend and frontend, then sign in with the demo administrator account.
+2. Open **Reports**, select **Services report**, and click **Download PDF**.
+3. Open the downloaded PDF and take a screenshot showing the report title, filters, and table.
+4. Add that screenshot to the Word document's report example section.
+
+### Tests added
+
+- `test/reportPdf.test.js` checks that the PDF generator returns a PDF buffer.
+- `test/seed.test.js` checks demo data counts, history, waiting entries, and repeatability.
+- `test/report.test.js` includes an admin PDF download integration test.

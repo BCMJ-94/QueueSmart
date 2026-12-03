@@ -285,12 +285,21 @@ describe('report API', () => {
   test('an unknown format returns 400', async () => {
     const response = await get('/api/reports/stats?format=xml', adminToken)
     assert.equal(response.status, 400)
-    assert.equal((await response.json()).errors.format, 'Format must be json or csv.')
+    assert.equal((await response.json()).errors.format, 'Format must be json, csv or pdf.')
   })
 
   test('an unknown report returns 404', async () => {
     const response = await get('/api/reports/secrets', adminToken)
     assert.equal(response.status, 404)
+  })
+
+  test('format=pdf downloads a PDF file', async () => {
+    const response = await get('/api/reports/services?format=pdf', adminToken)
+    assert.equal(response.status, 200)
+    assert.match(response.headers.get('content-type'), /^application\/pdf/)
+    assert.match(response.headers.get('content-disposition'), /queuesmart-services-report-2026-12-01\.pdf/)
+    const bytes = Buffer.from(await response.arrayBuffer())
+    assert.equal(bytes.subarray(0, 5).toString(), '%PDF-')
   })
 
   test('format=csv downloads a CSV file', async () => {

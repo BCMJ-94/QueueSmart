@@ -44,6 +44,7 @@ table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:9px;bord
 #toast{position:fixed;bottom:20px;right:20px;background:var(--pr);color:#fff;padding:11px 18px;border-radius:99px;display:none;box-shadow:var(--sh)}
 .auth{max-width:390px;margin:50px auto;text-align:center}.auth form{text-align:left}
 .tabs{display:flex;gap:8px;justify-content:center;margin-bottom:8px}
+.report-scroll{overflow-x:auto}.report-scroll table{min-width:760px}.report-scroll th{white-space:nowrap}
 </style></head><body>
 <div id="root"></div><div id="toast"></div>
 
@@ -95,7 +96,11 @@ const S = {
   ],
   hist: [],             // loaded from /api/history
   notes: [],             // loaded from /api/notifications
-  q:[]
+  q:[],
+  report: null,
+  reportType: 'services',
+  reportError: '',
+  reportFilters: { from: '', to: '', serviceId: '' }
 };
 
 // Find a service by id, and find "You" in its queue (1-based position, 0 = not in queue)
@@ -142,12 +147,12 @@ async function recordQueueActivity(type, service, position){
 }
 
 // ---------- NAVIGATION ----------
-function go(v){ S.view = v; S.showN = false; if(S.role === 'admin' && ['adash', 'svcm'].includes(v)) { loadServices() }; if(v === 'hist') loadHistory(); render(); }
+function go(v){ S.view = v; S.showN = false; if(S.role === 'admin' && ['adash', 'svcm', 'reports'].includes(v)) { loadServices({rerender:false}).then(() => { if(S.view === v) render(); }); }; if(v === 'hist') loadHistory(); if(v === 'reports') loadReport(); render(); }
 async function loadNotifications(){ if(!S.token) return; try { const data = await api('/api/notifications'); S.notes = data.notifications || []; S.unread = data.unreadCount ?? S.notes.filter(n => !n.read).length; if(S.role) render(); } catch(err){ toast('Could not load notifications.'); } }
 async function loadHistory(){ if(!S.token) return; try { const data = await api('/api/history'); S.hist = (data.history || []).map(h => ({ d: new Date(h.occurredAt).toLocaleString(), s: h.serviceName || `Service ${h.serviceId}`, o: h.outcome })); if(S.role && S.view === 'hist') render(); } catch(err){ toast('Could not load history.'); } }
 async function markNotificationsRead(){ try { await api('/api/notifications/read-all', {method:'PATCH'}); S.notes = S.notes.map(n => ({...n, read:true})); S.unread = 0; } catch(err){ toast('Could not update notifications.'); } }
 const USER_NAV  = [['dash','🏠 Dashboard'],['join','🎟️ Join Queue'],['status','⏳ Status'],['hist','📖 History']];
-const ADMIN_NAV = [['adash','🏠 Dashboard'],['svcm','🧸 Services'],['qm','📋 Queues']];
+const ADMIN_NAV = [['adash','🏠 Dashboard'],['svcm','🧸 Services'],['qm','📋 Queues'], ['reports','📊 Reports']];
 // ---------- MAIN RENDER: draws login screen OR header + current view ----------
 function render(){
  if(!S.role){ $('#root').innerHTML = authView(); return; }
@@ -222,6 +227,69 @@ async function logout(){
  S.role = null; S.email = ''; S.token = null; S.view = 'login'; S.notes = []; S.hist = []; S.unread = 0; render();
 }
 
+// ---------- ADMIN REPORTS ----------
+function reportQuery(format = 'json') {
+  const params = new URLSearchParams({ format });
+  const from = $('#reportFrom')?.value ?? S.reportFilters.from;
+  const to = $('#reportTo')?.value ?? S.reportFilters.to;
+  const serviceId = $('#reportService')?.value ?? S.reportFilters.serviceId;
+  if (from) params.set('from', from);
+  if (to) params.set('to', to);
+  if (serviceId) params.set('serviceId', serviceId);
+  return params.toString();
+}
+async function loadReport() {
+  if (!S.token || S.role !== 'admin') return;
+  try {
+    const type = $('#reportType')?.value || S.reportType || 'services';
+    S.reportFilters = { from: $('#reportFrom')?.value ?? S.reportFilters.from, to: $('#reportTo')?.value ?? S.reportFilters.to, serviceId: $('#reportService')?.value ?? S.reportFilters.serviceId };
+    const query = reportQuery('json');
+    S.reportType = type;
+    const data = await api(`/api/reports/${type}?${query}`);
+    S.report = data.report;
+    S.reportError = '';
+  } catch (err) {
+    S.reportError = err.message || 'Could not generate report.';
+  }
+  if (S.view === 'reports') render();
+}
+async function downloadReport(format) {
+  try {
+    const type = $('#reportType')?.value || S.reportType || 'services';
+    const query = reportQuery(format);
+    const response = await fetch(`${API_BASE_URL}/api/reports/${type}?${query}`, {
+      headers: S.token ? { Authorization: `Bearer ${S.token}` } : {}
+    });
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      throw new Error(error.message || `Download failed (${response.status}).`);
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `queuesmart-${type}-report.${format}`;
+    document.body.appendChild(link); link.click(); link.remove(); URL.revokeObjectURL(url);
+  } catch (err) { toast(err.message || 'Could not download report.'); }
+}
+function reportTable(report) {
+  if (!report) return '<p class="mu">Choose filters and generate a report.</p>';
+  if (report.type === 'services') {
+    const rows = report.services || [];
+    return `<div class="report-scroll"><table><thead><tr><th>Service</th><th>Duration</th><th>Priority</th><th>Status</th><th>Joined</th><th>Served</th><th>Canceled</th><th>Waiting</th><th>Avg wait</th></tr></thead><tbody>${rows.map(r => `<tr><td>${escapeHtml(r.name)}</td><td>${r.duration} min</td><td>${escapeHtml(r.priority)}</td><td>${escapeHtml(r.status)}</td><td>${r.joined}</td><td>${r.served}</td><td>${r.canceled}</td><td>${r.waiting}</td><td>${r.averageWaitMinutes == null ? '—' : `${r.averageWaitMinutes} min`}</td></tr>`).join('')}</tbody></table></div>`;
+  }
+  if (report.type === 'users') {
+    const rows = [];
+    for (const u of report.users || []) {
+      if (!u.history?.length) rows.push([u.email, u.fullName, u.role, u.totals.joined, u.totals.served, u.totals.left, u.totals.removed, '—', 'No activity']);
+      else for (const h of u.history) rows.push([u.email, u.fullName, u.role, u.totals.joined, u.totals.served, u.totals.left, u.totals.removed, h.serviceName, h.outcome, new Date(h.occurredAt).toLocaleString()]);
+    }
+    return `<div class="report-scroll"><table><thead><tr><th>Email</th><th>Name</th><th>Role</th><th>Joined</th><th>Served</th><th>Left</th><th>Removed</th><th>Service</th><th>Outcome</th><th>Date</th></tr></thead><tbody>${rows.map(row => `<tr>${row.map(cell => `<td>${escapeHtml(cell)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+  }
+  const st = report.stats;
+  return `<div class="grid">${[['Total joined',st.totalJoined],['Total served',st.totalServed],['Canceled / left',st.totalCanceled],['Waiting now',st.currentlyWaiting],['Unique users',st.uniqueUsers],['Average wait',st.averageWaitMinutes == null ? '—' : `${st.averageWaitMinutes} min`],['Longest wait',st.longestWaitMinutes == null ? '—' : `${st.longestWaitMinutes} min`],['Busiest service',st.busiestService ? `${st.busiestService.name} (${st.busiestService.joined})` : '—']].map(([label,value]) => `<div class="card"><div class="mu">${label}</div><h3>${escapeHtml(value)}</h3></div>`).join('')}</div><h3>Daily activity</h3><div class="report-scroll"><table><tr><th>Date</th><th>Joined</th><th>Served</th></tr>${st.perDay.map(d => `<tr><td>${escapeHtml(d.date)}</td><td>${d.joined}</td><td>${d.served}</td></tr>`).join('')}</table></div>`;
+}
+
 // ---------- VIEWS: each function returns the HTML for one screen ----------
 const V = {
  // USER: dashboard = my queue + notification summary + active services
@@ -280,6 +348,19 @@ const V = {
 <label>Priority level</label><select id="sp">${['low','medium','high'].map(p => `<option ${e.pri==p?'selected':''}>${p}</option>`).join('')}</select>
 <p><button class="btn p" onclick="saveSvc()">Save service</button> ${e.id ? `<button class="btn" onclick="S.edit=null;render()">Cancel</button>` : ''}</p>
 </div></div>`; },
+ // ADMIN: reports with server-side filters and CSV/PDF exports
+ reports(){
+   return `<h2>Reports 📊</h2><div class="card">
+<div class="grid">
+<div><label>Report type</label><select id="reportType" onchange="S.reportType=this.value;loadReport()"><option value="users" ${S.reportType==='users'?'selected':''}>Users report</option><option value="services" ${S.reportType==='services'?'selected':''}>Services report</option><option value="stats" ${S.reportType==='stats'?'selected':''}>Statistics report</option></select></div>
+<div><label>Start date</label><input id="reportFrom" type="date" value="${escapeHtml(S.reportFilters.from)}"></div>
+<div><label>End date</label><input id="reportTo" type="date" value="${escapeHtml(S.reportFilters.to)}"></div>
+<div><label>Service</label><select id="reportService"><option value="">All services</option>${S.svcs.map(x => `<option value="${escapeHtml(x.id)}" ${x.id==S.reportFilters.serviceId?'selected':''}>${escapeHtml(x.name)}</option>`).join('')}</select></div>
+</div>
+<div class="row" style="margin-top:16px"><button class="btn p" onclick="loadReport()">Generate report</button><span class="sp"></span><button class="btn" onclick="downloadReport('csv')">Download CSV</button><button class="btn" onclick="downloadReport('pdf')">Download PDF</button></div>
+${S.reportError ? `<p class="err">${escapeHtml(S.reportError)}</p>` : ''}
+</div><div class="card"><div class="row"><h3 class="sp">${S.report ? `${S.report.type[0].toUpperCase()}${S.report.type.slice(1)} results` : 'Report results'}</h3><span class="mu">${S.report ? `Generated ${new Date(S.report.generatedAt).toLocaleString()}` : ''}</span></div>${reportTable(S.report)}</div>`;
+ },
  // ADMIN: view one service's queue, reorder / remove / serve next (UI only)
  qm(){
    const s = svc(S.qsel);

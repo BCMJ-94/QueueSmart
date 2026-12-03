@@ -1,6 +1,7 @@
 import { Router } from 'express'
 import { requireAdministrator } from './authMiddleware.js'
 import { ReportError, toCsv } from './reportService.js'
+import {generateReportPdf} from "./reportPdf.js";
 
 // Reporting module routes. Administrators only.
 //
@@ -15,10 +16,10 @@ export function createReportRoutes({ reportService, requireAuth }) {
   const router = Router()
   router.use(requireAuth, requireAdministrator)
 
-  router.get('/:type', (request, response) => {
+  router.get('/:type', async(request, response) => {
     const { format = 'json', ...filters } = request.query
-    if (format !== 'json' && format !== 'csv') {
-      throw new ReportError(400, 'Check the report filters and try again.', { format: 'Format must be json or csv.' })
+    if (format !== 'json' && format !== 'csv' && format !== 'pdf') {
+      throw new ReportError(400, 'Check the report filters and try again.', { format: 'Format must be json, csv or pdf.' })
     }
 
     const report = reportService.generate(request.params.type, filters)
@@ -28,6 +29,20 @@ export function createReportRoutes({ reportService, requireAuth }) {
       response.set('Content-Type', 'text/csv; charset=utf-8')
       response.set('Content-Disposition', `attachment; filename="queuesmart-${report.type}-report-${day}.csv"`)
       return response.send(toCsv(report))
+    }
+
+     if (format === 'pdf') {
+      const pdf = await generateReportPdf(report)
+
+      const day = report.generatedAt.slice(0, 10)
+
+      response.set('Content-Type', 'application/pdf')
+      response.set(
+        'Content-Disposition',
+        `attachment; filename="queuesmart-${report.type}-report-${day}.pdf"`
+      )
+
+      return response.send(pdf)
     }
 
     return response.json({ report })
