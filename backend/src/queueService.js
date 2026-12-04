@@ -22,6 +22,9 @@
 //                    -> stores a history entry. outcome is 'Served', 'Left queue' or 'Removed'.
 //   getUserEmail(userId) -> the user's email, or undefined
 //   notify({ userId, type, message, serviceId, serviceName })   (optional)
+//   estimateWait({ queueId, position, defaultMinutes }) -> { minutes, low, high, basis, sampleSize }
+//                    (optional, from waitTimeService.js). Without it the estimate is
+//                    position x service.duration, exactly as before.
 //
 // History and notifications are written after the queue change has been saved, so a
 // failure in one of them can never undo a join, leave or serve.
@@ -36,7 +39,7 @@ export class QueueError extends Error {
   }
 }
 
-export function createQueueService({ db, getService, recordHistory, getUserEmail, notify = () => {} }) {
+export function createQueueService({ db, getService, recordHistory, getUserEmail, notify = () => {}, estimateWait }) {
   if (!db) {
     throw new TypeError('A database connection is required.')
   }
@@ -86,7 +89,14 @@ export function createQueueService({ db, getService, recordHistory, getUserEmail
     `),
 
     addEntry: db.prepare('INSERT INTO QueueEntry (queue_id, user_id, position) VALUES (?, ?, ?)'),
-    setEntryStatus: db.prepare('UPDATE QueueEntry SET status = ? WHERE entry_id = ?'),
+    // closed_at is stamped for every way out of the line; served_at only when an administrator serves
+    setEntryStatus: db.prepare(`
+      UPDATE QueueEntry
+      SET status = ?1,
+          closed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+          served_at = CASE WHEN ?1 = 'served' THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') ELSE served_at END
+      WHERE entry_id = ?2
+    `),
     setEntryPosition: db.prepare('UPDATE QueueEntry SET position = ? WHERE entry_id = ?'),
     moveEveryoneBehindUp: db.prepare(`
       UPDATE QueueEntry SET position = position - 1
@@ -140,6 +150,26 @@ export function createQueueService({ db, getService, recordHistory, getUserEmail
 
   // ---------- user actions ----------
 
+  // Static estimate (position x configured minutes), or a history-based one when an estimator
+  // is configured. The extra fields appear only with an estimator, so the default response shape
+  // is unchanged. A failing estimator must never break the queue, so it falls back to static.
+  function waitEstimate(row, service) {
+    const staticMinutes = row.position * service.duration
+    if (!estimateWait) return { estimatedWaitMinutes: staticMinutes }
+    try {
+      const result = estimateWait({ queueId: row.queue_id, position: row.position, defaultMinutes: service.duration })
+      return {
+        estimatedWaitMinutes: result.minutes,
+        estimateRange: result.low === null ? null : [result.low, result.high],
+        estimateBasis: result.basis,
+        sampleSize: result.sampleSize,
+      }
+    } catch (error) {
+      console.error('Wait-time estimate failed; using the configured duration.', error)
+      return { estimatedWaitMinutes: staticMinutes, estimateRange: null, estimateBasis: 'default', sampleSize: 0 }
+    }
+  }
+
   function myQueue(userId) {
     const row = sql.waitingForUser.get(userId)
     if (!row) return { entry: null }
@@ -150,7 +180,7 @@ export function createQueueService({ db, getService, recordHistory, getUserEmail
         serviceId: service.id,
         serviceName: service.name,
         position: row.position,
-        estimatedWaitMinutes: row.position * service.duration,
+        ...waitEstimate(row, service),
         status: row.position === 1 ? 'almost-ready' : 'waiting',
       },
     }
