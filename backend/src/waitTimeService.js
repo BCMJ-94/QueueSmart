@@ -52,6 +52,18 @@ export function percentile(sorted, q) {
   return sorted[lower] + (sorted[upper] - sorted[lower]) * (index - lower)
 }
 
+// Reads WAIT_ESTIMATE_UTC_OFFSET_MINUTES: whole minutes from UTC (Chicago in winter is -360).
+// Unset or blank means "use the server's own time zone" (undefined). Anything else invalid throws,
+// so a typo stops the server at start-up instead of silently shifting every bucket.
+export function parseUtcOffsetMinutes(value) {
+  if (value === undefined || value === null || String(value).trim() === '') return undefined
+  const offset = Number(value)
+  if (!Number.isInteger(offset) || offset < -840 || offset > 840) {
+    throw new Error('WAIT_ESTIMATE_UTC_OFFSET_MINUTES must be whole minutes between -840 and 840.')
+  }
+  return offset
+}
+
 // "weekday-hour" label; shifted by a fixed UTC offset when one is configured
 function bucketOf(date, utcOffsetMinutes) {
   if (utcOffsetMinutes === undefined) return `${date.getDay()}-${date.getHours()}`

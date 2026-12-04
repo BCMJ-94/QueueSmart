@@ -5,7 +5,7 @@ import { createHistoryService } from './historyService.js'
 import { openDatabase } from './db.js'
 import { createServiceService } from './serviceService.js'
 import { createQueueService } from './queueService.js'
-import { createWaitTimeService } from './waitTimeService.js'
+import { createWaitTimeService, parseUtcOffsetMinutes } from './waitTimeService.js'
 
 const port = Number(process.env.PORT ?? 3001)
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT must be a valid TCP port.')
@@ -23,19 +23,10 @@ if (adminEmail && adminPassword && !authService.getUserForEmail?.(adminEmail)) {
   catch (error) { if (!/already exists/i.test(error.message)) throw error }
 }
 
-// Optional business time zone for time-of-day patterns, as minutes from UTC (Chicago winter: -360).
-// Unset means the server's own time zone.
-function utcOffsetFromEnv(value) {
-  if (value === undefined || value === '') return undefined
-  const offset = Number(value)
-  if (!Number.isInteger(offset) || offset < -840 || offset > 840) throw new Error('WAIT_ESTIMATE_UTC_OFFSET_MINUTES must be whole minutes between -840 and 840.')
-  return offset
-}
-
 // Opt-in: set HISTORICAL_WAIT_ESTIMATES=true to estimate waits from past queue activity
 // instead of position x configured minutes.
 const waitTimeService = ['true', '1'].includes(String(process.env.HISTORICAL_WAIT_ESTIMATES).toLowerCase())
-  ? createWaitTimeService({ db, utcOffsetMinutes: utcOffsetFromEnv(process.env.WAIT_ESTIMATE_UTC_OFFSET_MINUTES) })
+  ? createWaitTimeService({ db, utcOffsetMinutes: parseUtcOffsetMinutes(process.env.WAIT_ESTIMATE_UTC_OFFSET_MINUTES) })
   : undefined
 
 const queueService = createQueueService({
