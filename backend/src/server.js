@@ -5,7 +5,6 @@ import { createHistoryService } from './historyService.js'
 import { openDatabase } from './db.js'
 import { createServiceService } from './serviceService.js'
 import { createQueueService } from './queueService.js'
-import { createWaitTimeService, parseUtcOffsetMinutes } from './waitTimeService.js'
 
 const port = Number(process.env.PORT ?? 3001)
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT must be a valid TCP port.')
@@ -23,15 +22,8 @@ if (adminEmail && adminPassword && !authService.getUserForEmail?.(adminEmail)) {
   catch (error) { if (!/already exists/i.test(error.message)) throw error }
 }
 
-// Opt-in: set HISTORICAL_WAIT_ESTIMATES=true to estimate waits from past queue activity
-// instead of position x configured minutes.
-const waitTimeService = ['true', '1'].includes(String(process.env.HISTORICAL_WAIT_ESTIMATES).toLowerCase())
-  ? createWaitTimeService({ db, utcOffsetMinutes: parseUtcOffsetMinutes(process.env.WAIT_ESTIMATE_UTC_OFFSET_MINUTES) })
-  : undefined
-
 const queueService = createQueueService({
   db,
-  estimateWait: waitTimeService?.estimate,
   getService: (id) => serviceService.getById(id) ?? undefined,
   recordHistory: (event) => historyService.record(event),
   getUserEmail: (userId) => authService.getUserById(userId)?.email,

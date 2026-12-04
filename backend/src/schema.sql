@@ -59,11 +59,8 @@ CREATE TABLE IF NOT EXISTS QueueEntry (
   user_id        TEXT NOT NULL REFERENCES UserCredentials(user_id) ON DELETE CASCADE,
   position       INTEGER NOT NULL CHECK (position >= 1),
   join_time      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-  status         TEXT NOT NULL DEFAULT 'waiting' CHECK (status IN ('waiting', 'served', 'canceled')),
-  served_at      TEXT,   -- set when an administrator serves this entry (feeds historical wait estimates)
-  closed_at      TEXT    -- set when the entry stops waiting for any reason (served or canceled)
+  status         TEXT NOT NULL DEFAULT 'waiting' CHECK (status IN ('waiting', 'served', 'canceled'))
 );
--- Databases created before served_at/closed_at existed get them from migrate() in db.js.
 -- A user can be waiting in only one queue at a time.
 CREATE UNIQUE INDEX IF NOT EXISTS one_waiting_entry_per_user
   ON QueueEntry(user_id) WHERE status = 'waiting';
