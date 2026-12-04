@@ -85,7 +85,6 @@ const S = {
   view: 'login',       // which screen is showing
   auth: 'login',       // login/register tab
   my: null,            // id of the service the user is queued in
-  myEntry: null,       // the API's queue entry for the user (position and wait estimate)
   showN: false,        // is the notification panel open?
   unread: 0,           // unread notification count
   qsel: 1,             // service selected in Queue Management
@@ -136,16 +135,6 @@ const pos = s => s.q.indexOf('You') + 1;
 const today = () => new Date().toISOString().slice(0, 10);
 
 // ---------- NOTIFICATIONS (in-app only) ----------
-// "12 min (8-16 min)" when the API gave a range, plus where the number comes from.
-// Falls back to position x minutes per person when the API estimate is missing or out of date.
-function waitText(position, perPerson){
-  const e = S.myEntry;
-  if(!e || e.position !== position) return `<b>${position * perPerson} min</b>`;
-  const range = Array.isArray(e.estimateRange) && e.estimateRange[0] < e.estimateRange[1]
-    ? ` <span class="mu">(${e.estimateRange[0]}–${e.estimateRange[1]} min)</span>` : '';
-  const basis = e.estimateBasis === 'historical' ? ' <span class="mu">· based on recent activity</span>' : '';
-  return `<b>${e.estimatedWaitMinutes} min</b>${range}${basis}`;
-}
 function escapeHtml(value){ return String(value ?? '').replace(/[&<>\"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c])); }
 async function toggleNotifications(){ S.showN = !S.showN; if(S.showN){ await loadNotifications(); } render(); }
 function toast(m){ const t = $('#toast'); t.textContent = m; t.style.display = 'block'; setTimeout(() => t.style.display = 'none', 2500); }
@@ -219,7 +208,6 @@ async function doAuth(){
      try {
        const { entry } = await queueApi.myQueue();
        S.my = entry ? entry.serviceId : null;
-       S.myEntry = entry ?? null;
      } catch (_) { S.my = null; }
    }
    if(reg) toast('Account created ✨');
@@ -330,7 +318,7 @@ const V = {
    if(!S.my) return `<h2>Queue Status ⏳</h2><div class="card">You are not in a queue. <button class="btn p" onclick="go('join')">Join one</button></div>`;
    const s = svc(S.my), p = pos(s), st = p == 1 ? ['Almost ready 💛','medium'] : ['Waiting 💤',''];
    return `<h2>Queue Status ⏳</h2><div class="card"><h3>${s.name}</h3><div class="big">#${p}</div>
-<p>Estimated wait: ${waitText(p, s.dur)}</p>
+<p>Estimated wait: <b>${p * s.dur} min</b></p>
 <p>Status: <span class="badge ${st[1]}">${st[0]}</span></p>
 <p class="mu">Waiting → Almost ready → Served</p>
 <button class="btn p" onclick="serve('${s.id}')">Simulate: serve next</button>
@@ -393,7 +381,6 @@ async function join(id){
   try {
     const { entry } = await queueApi.join(id);
     S.my = id;
-    S.myEntry = entry;
     S.q = S.q.filter(n => n !== 'You');
     S.q.splice(entry.position - 1, 0, 'You');
     await Promise.all([loadNotifications(), loadHistory()]);
@@ -408,7 +395,6 @@ async function leave(){
   try {
     await queueApi.leave();
     S.my = null;
-    S.myEntry = null;
     S.q = S.q.filter(n => n !== 'You');
     await Promise.all([loadNotifications(), loadHistory()]);
     toast('You left the queue');
