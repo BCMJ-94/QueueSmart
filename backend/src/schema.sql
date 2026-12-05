@@ -61,9 +61,10 @@ CREATE TABLE IF NOT EXISTS QueueEntry (
   join_time      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   status         TEXT NOT NULL DEFAULT 'waiting' CHECK (status IN ('waiting', 'served', 'canceled')),
   served_at      TEXT,   -- set when an administrator serves this entry (feeds historical wait estimates)
-  closed_at      TEXT    -- set when the entry stops waiting for any reason (served or canceled)
+  closed_at      TEXT,   -- set when the entry stops waiting for any reason (served or canceled)
+  alert_sent_at  TEXT    -- set once the "wait is down to about 10 minutes" alert is sent (or not needed), so it fires only once
 );
--- Databases created before served_at/closed_at existed get them from migrate() in db.js.
+-- Databases created before served_at/closed_at/alert_sent_at existed get them from migrate() in db.js.
 -- A user can be waiting in only one queue at a time.
 CREATE UNIQUE INDEX IF NOT EXISTS one_waiting_entry_per_user
   ON QueueEntry(user_id) WHERE status = 'waiting';

@@ -29,6 +29,7 @@ export function migrate(db) {
   const columns = db.prepare('PRAGMA table_info(QueueEntry)').all().map((column) => column.name)
   if (!columns.includes('served_at')) db.exec('ALTER TABLE QueueEntry ADD COLUMN served_at TEXT')
   if (!columns.includes('closed_at')) db.exec('ALTER TABLE QueueEntry ADD COLUMN closed_at TEXT')
+  if (!columns.includes('alert_sent_at')) db.exec('ALTER TABLE QueueEntry ADD COLUMN alert_sent_at TEXT')
 
   // Backfill: for entries served before served_at existed, use the first matching 'Served' History
   // row at or after the join time (the same rule reportService uses to measure waits).

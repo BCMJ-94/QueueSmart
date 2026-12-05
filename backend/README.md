@@ -1,6 +1,6 @@
 # QueueSmart backend
 
-Express API backed by SQLite (`node:sqlite`, Node.js 22.13+). Accounts, services, notifications, and history are persisted in `data/queuesmart.db`. Session tokens and the active in-memory queue are process-local.
+Express API backed by SQLite (`node:sqlite`, Node.js 22.13+). Accounts, services, queues, notifications, and history are persisted in `data/queuesmart.db`. Session tokens are process-local.
 
 ## Run
 
@@ -11,7 +11,7 @@ cp .env.example .env
 npm run dev
 ```
 
-The API listens on `http://localhost:3001`. Keep `.env`, `data/`, and `node_modules/` out of Git.
+The API listens on `http://localhost:3001`. `.env`, `data/` (the SQLite database) and `node_modules/` are in the repository's `.gitignore`; do not commit them.
 
 ## Tests
 
@@ -32,7 +32,11 @@ Routes are authenticated and derive ownership from `request.user.id`:
 - `PATCH /api/notifications/read-all`
 - `GET /api/history`
 
-The browser loads these endpoints when opening the notification panel or History view.
+The browser loads these endpoints when opening the notification panel or History view. Notifications and history are created by the queue service (join, leave, serve, remove, the smart alert); there is no HTTP endpoint for creating them.
+
+## Smart alert and "Join instead"
+
+`queueService` sends a one-time `wait_alert` notification when a waiting person's estimated wait drops to 10 minutes or less (`SMART_ALERT_MINUTES`; the once-only flag is `QueueEntry.alert_sent_at`, added to existing databases by `migrate()`). `GET /api/queues/me` and `GET /api/queues/estimates` include a `suggestion` for an open service that is at least 5 minutes faster, and `POST /api/queues/:serviceId/switch` leaves the current queue and joins another in one transaction. `createQueueService` takes an optional `listServices()` for suggestions; without it nothing changes from before. Tests: `test/smartAlert.test.js` (service), `test/smartAlertFrontend.test.js` (page), and the HTTP cases at the end of `test/queueApi.test.js`.
 
 ## Reports (administrators only)
 
@@ -83,7 +87,7 @@ Demo sign-in accounts:
 
 These credentials are for local coursework demonstrations only. Do not use them in a deployed environment.
 
-The seed script detects optional `QueueEntry.served_at` and `QueueEntry.left_at` columns, so it will populate those fields if the Smart Wait Time work adds them.
+The seed script fills `QueueEntry.served_at` (served visits) and `QueueEntry.closed_at` (served and left visits) so the historical wait estimates have data to learn from.
 
 ### PDF screenshot for the assignment document
 

@@ -28,6 +28,7 @@ const queueService = createQueueService({
       open: service.status === 'open',
     }
     },
+  listServices: () => serviceService.list().map((service) => ({ ...service, open: service.status === 'open' })),
   recordHistory: (event) => history.push(event),
   getUserEmail: (userId) => emails.get(userId),
 })
@@ -112,6 +113,8 @@ test('every queue route requires a signed-in user', async () => {
     ['GET', '/api/queues/me'],
     ['DELETE', '/api/queues/me'],
     ['POST', '/api/queues/1/join'],
+    ['POST', '/api/queues/1/switch'],
+    ['GET', '/api/queues/estimates'],
     ['GET', '/api/queues/1'],
     ['POST', '/api/queues/1/serve-next'],
     ['DELETE', '/api/queues/1/entries/1'],
@@ -167,7 +170,11 @@ test('joining returns 201 with the position, wait and status, and GET /me agrees
   const response = await join(user, service)
   assert.equal(response.status, 201)
   const { entry } = await response.json()
-  assert.deepEqual(entry, {
+  // `suggestion` depends on which other services exist (other tests leave some behind), so it is
+  // checked on its own in the estimates tests at the end of this file
+  const { suggestion, ...details } = entry
+  assert.ok('suggestion' in entry)
+  assert.deepEqual(details, {
     serviceId: service.id,
     serviceName: 'Urgent Care',
     position: 1,
@@ -350,4 +357,70 @@ test('closing a service blocks new joins but the people waiting can still be ser
   const served = await request(`/api/queues/${service.id}/serve-next`, { method: 'POST', token: adminToken })
   assert.equal(served.status, 200)
   assert.equal((await served.json()).served.userId, waiting.id)
+})
+
+// ---------- estimates and "join instead" ----------
+
+test('GET /estimates is open to normal users and lists each service with its wait and any suggestion', async () => {
+  const user = await signUp()
+  const busy = await newService({ duration: 10 })
+  const quiet = await newService({ duration: 10 })
+  for (let i = 0; i < 3; i++) await join(await signUp(), busy)
+
+  const response = await request('/api/queues/estimates', { token: user.token })
+  assert.equal(response.status, 200)
+  const byId = Object.fromEntries((await response.json()).services.map((s) => [s.serviceId, s]))
+  assert.equal(byId[busy.id].waiting, 3)
+  assert.equal(byId[busy.id].estimatedWaitMinutes, 40)
+  assert.ok(byId[busy.id].suggestion, 'an emptier service should be suggested')
+  assert.ok(byId[busy.id].suggestion.estimatedWaitMinutes <= 10)
+  assert.equal(byId[quiet.id].estimatedWaitMinutes, 10)
+})
+
+test('GET /me includes the suggestion for someone who would wait less elsewhere', async () => {
+  const busy = await newService({ duration: 10 })
+  await newService({ duration: 10 })
+  await join(await signUp(), busy)
+  const user = await signUp()
+  await join(user, busy)
+
+  const { entry } = await (await request('/api/queues/me', { token: user.token })).json()
+  assert.equal(entry.estimatedWaitMinutes, 20)
+  // other tests leave open services behind, so check the shape of the suggestion rather than which service it is
+  assert.ok(entry.suggestion.estimatedWaitMinutes <= 10)
+  assert.ok(entry.suggestion.savingMinutes >= 10)
+  assert.notEqual(entry.suggestion.serviceId, busy.id)
+})
+
+test('POST /:serviceId/switch moves the user to the other queue (201) and shows up in both lists', async () => {
+  const from = await newService()
+  const to = await newService()
+  const stay = await signUp()
+  const mover = await signUp()
+  await join(stay, from)
+  await join(mover, from)
+
+  const response = await request(`/api/queues/${to.id}/switch`, { method: 'POST', token: mover.token })
+  assert.equal(response.status, 201)
+  assert.equal((await response.json()).entry.serviceId, to.id)
+  assert.equal((await (await list(from)).json()).entries.length, 1)
+  assert.equal((await (await list(to)).json()).entries[0].email, mover.email)
+  assert.deepEqual(historyFor(mover), ['Joined queue', 'Left queue', 'Joined queue'])
+})
+
+test('POST /:serviceId/switch returns 409 when not queued, already there, or the target is closed, and 404 for an unknown service', async () => {
+  const one = await newService()
+  const two = await newService()
+  const user = await signUp()
+
+  const notQueued = await request(`/api/queues/${one.id}/switch`, { method: 'POST', token: user.token })
+  assert.equal(notQueued.status, 409)
+
+  await join(user, one)
+  assert.equal((await request(`/api/queues/${one.id}/switch`, { method: 'POST', token: user.token })).status, 409)
+
+  await request(`/api/services/${two.id}/status`, { method: 'PATCH', token: adminToken, json: { status: 'closed' } })
+  assert.equal((await request(`/api/queues/${two.id}/switch`, { method: 'POST', token: user.token })).status, 409)
+  assert.equal((await request('/api/queues/does-not-exist/switch', { method: 'POST', token: user.token })).status, 404)
+  assert.equal((await (await request('/api/queues/me', { token: user.token })).json()).entry.serviceId, one.id)
 })

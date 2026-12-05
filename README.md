@@ -21,7 +21,7 @@ cd frontend
 npx serve -l 5500
 ```
 
-Open `http://localhost:5500`. The API runs on `http://localhost:3001` by default. The SQLite database is created at `backend/data/queuesmart.db`; do not commit the database or `.env` file.
+Open `http://localhost:5500`. The API runs on `http://localhost:3001` by default. The SQLite database is created at `backend/data/queuesmart.db` on first start. `backend/data/` and `.env` are in `.gitignore`, so neither is committed. To reset your local data, stop the server and delete the `backend/data/` folder.
 
 ## Tests and coverage
 
@@ -43,6 +43,25 @@ The notification/history tests use temporary SQLite databases and verify user is
 | GET | `/api/history` | List current user's queue history |
 
 All four endpoints require a valid bearer token. Never accept a `user_id` from the browser to determine ownership; the API uses the authenticated user's ID.
+
+Notifications and history are written by the queue service itself when someone joins, leaves, is served or removed. There is no public endpoint for creating them (the old demo endpoint `POST /api/activity` has been removed).
+
+### Queue endpoints for the wait alert and "Join instead"
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/api/queues/me` | Current user's queue entry. Now also includes `suggestion` (see below) |
+| GET | `/api/queues/estimates` | Every service with the wait if you joined now (or your own wait where you are queued), and a `suggestion` for each |
+| POST | `/api/queues/:serviceId/switch` | "Join instead": leave the current queue and join this one in a single step (201 with the new entry) |
+
+All require a valid bearer token. `switch` returns 409 if you are not in a queue, are already in that queue, or the target is closed, and 404 for an unknown service.
+
+## Smart alert and "Join instead"
+
+- **Alert:** when the people ahead of someone leave, are served, are removed or are moved, their estimated wait drops. The first time it is **10 minutes or less** they get one `wait_alert` notification, for example "Your wait at Clinic is down to about 10 min. Walk-in has about 5 min right now. You can join instead from the Queue Status page." It is sent only once per queue visit (`QueueEntry.alert_sent_at`). Someone who joins with a wait already under 10 minutes is marked silently, because for them it never dropped. The threshold is `SMART_ALERT_MINUTES` in `backend/src/queueService.js`.
+- **Suggestion:** the open service (other than your own) with the shortest wait, shown only if it is at least 5 minutes faster than your current wait. It uses the same estimate as everything else, so with `HISTORICAL_WAIT_ESTIMATES=true` it uses the history-based numbers. The response looks like `{ serviceId, serviceName, waiting, estimatedWaitMinutes, savingMinutes }`, or `null` when nothing is worth suggesting.
+- **Screens:** the Join Queue and Queue Status screens show the estimate, the suggestion and a **Join instead** button. The page re-reads the queue every 15 seconds and shows a message when a new alert arrives. "Join instead" puts you at the back of the other queue, which is the position the suggested wait assumes.
+- An alert or suggestion problem never blocks a join, leave or serve: it is logged and skipped.
 
 ## Historical wait-time estimates
 

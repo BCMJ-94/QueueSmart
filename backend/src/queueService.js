@@ -25,6 +25,11 @@
 //   estimateWait({ queueId, position, defaultMinutes }) -> { minutes, low, high, basis, sampleSize }
 //                    (optional, from waitTimeService.js). Without it the estimate is
 //                    position x service.duration, exactly as before.
+//   listServices()   -> every service (optional). Needed for the "join instead" suggestion; without it
+//                    myQueue() has no `suggestion` field and estimates() returns no services.
+//   alertMinutes     smart alert threshold (default 10): a waiting person is notified once when their
+//                    estimated wait drops to this many minutes or fewer
+//   minSavingMinutes a suggested service must be at least this many minutes faster (default 5)
 //
 // History and notifications are written after the queue change has been saved, so a
 // failure in one of them can never undo a join, leave or serve.
@@ -39,7 +44,13 @@ export class QueueError extends Error {
   }
 }
 
-export function createQueueService({ db, getService, recordHistory, getUserEmail, notify = () => {}, estimateWait }) {
+export const SMART_ALERT_MINUTES = 10
+export const MIN_SAVING_MINUTES = 5
+
+export function createQueueService({
+  db, getService, listServices, recordHistory, getUserEmail, notify = () => {}, estimateWait,
+  alertMinutes = SMART_ALERT_MINUTES, minSavingMinutes = MIN_SAVING_MINUTES,
+}) {
   if (!db) {
     throw new TypeError('A database connection is required.')
   }
@@ -86,6 +97,18 @@ export function createQueueService({ db, getService, recordHistory, getUserEmail
     `),
     countWaiting: db.prepare(`
       SELECT COUNT(*) AS total FROM QueueEntry WHERE queue_id = ? AND status = 'waiting'
+    `),
+
+    // Smart alert: people still waiting who have not been alerted yet, and the one-time flag
+    unalertedInQueue: db.prepare(`
+      SELECT entry_id, user_id, position
+      FROM QueueEntry
+      WHERE queue_id = ? AND status = 'waiting' AND alert_sent_at IS NULL
+      ORDER BY position
+    `),
+    markAlerted: db.prepare(`
+      UPDATE QueueEntry SET alert_sent_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      WHERE entry_id = ? AND alert_sent_at IS NULL
     `),
 
     addEntry: db.prepare('INSERT INTO QueueEntry (queue_id, user_id, position) VALUES (?, ?, ?)'),
@@ -170,20 +193,111 @@ export function createQueueService({ db, getService, recordHistory, getUserEmail
     }
   }
 
+  // What a new person would wait if they joined this service now (last in line)
+  function waitIfJoined(service) {
+    const queueId = queueIdFor(service.id)
+    const waiting = queueId === undefined ? 0 : sql.countWaiting.get(queueId).total
+    return { waiting, ...waitEstimate({ queue_id: queueId, position: waiting + 1 }, service) }
+  }
+
+  // The open service (other than `excludeServiceId`) with the shortest wait, if it beats
+  // `waitMinutes` by at least minSavingMinutes. Null when there is nothing worth suggesting.
+  function suggestAlternative(excludeServiceId, waitMinutes) {
+    if (!listServices) return null
+    let best = null
+    for (const candidate of listServices()) {
+      if (String(candidate.id) === String(excludeServiceId) || !isOpen(candidate)) continue
+      const wait = waitIfJoined(candidate)
+      if (wait.estimatedWaitMinutes + minSavingMinutes > waitMinutes) continue
+      if (!best || wait.estimatedWaitMinutes < best.estimatedWaitMinutes) {
+        best = {
+          serviceId: candidate.id,
+          serviceName: candidate.name,
+          waiting: wait.waiting,
+          estimatedWaitMinutes: wait.estimatedWaitMinutes,
+          savingMinutes: waitMinutes - wait.estimatedWaitMinutes,
+        }
+      }
+    }
+    return best
+  }
+
   function myQueue(userId) {
     const row = sql.waitingForUser.get(userId)
     if (!row) return { entry: null }
 
     const service = requireService(row.service_id)
+    const estimate = waitEstimate(row, service)
     return {
       entry: {
         serviceId: service.id,
         serviceName: service.name,
         position: row.position,
-        ...waitEstimate(row, service),
+        ...estimate,
         status: row.position === 1 ? 'almost-ready' : 'waiting',
+        ...(listServices ? { suggestion: suggestAlternative(service.id, estimate.estimatedWaitMinutes) } : {}),
       },
     }
+  }
+
+  // For the Join Queue screen: the wait for every service (the user's own position where they are
+  // already waiting, otherwise the wait if they joined now) and a shorter-wait suggestion for each.
+  function estimates(userId) {
+    if (!listServices) return { services: [] }
+    const mine = sql.waitingForUser.get(userId)
+    return {
+      services: listServices().map((service) => {
+        const joined = mine !== undefined && String(mine.service_id) === String(service.id)
+        const wait = joined
+          ? { waiting: sql.countWaiting.get(mine.queue_id).total, ...waitEstimate(mine, service) }
+          : waitIfJoined(service)
+        const open = Boolean(isOpen(service))
+        return {
+          serviceId: service.id,
+          open,
+          joined,
+          waiting: wait.waiting,
+          estimatedWaitMinutes: wait.estimatedWaitMinutes,
+          estimateRange: wait.estimateRange ?? null,
+          estimateBasis: wait.estimateBasis ?? 'default',
+          suggestion: open || joined ? suggestAlternative(service.id, wait.estimatedWaitMinutes) : null,
+        }
+      }),
+    }
+  }
+
+  // ---------- smart alert ----------
+  // When people ahead of someone leave or are served, their estimated wait drops. The first time it
+  // is at or below alertMinutes they get one notification (with a shorter-wait suggestion if there
+  // is one). alert_sent_at makes it once-only; it is also stamped silently when someone joins with
+  // a wait already under the threshold, because for them it never "dropped".
+  function sendSmartAlerts(queueId, service) {
+    if (!service) return
+    try {
+      for (const entry of sql.unalertedInQueue.all(queueId)) {
+        const minutes = waitEstimate({ queue_id: queueId, position: entry.position }, service).estimatedWaitMinutes
+        if (minutes > alertMinutes) continue
+        if (sql.markAlerted.run(entry.entry_id).changes !== 1) continue
+
+        const suggestion = suggestAlternative(service.id, minutes)
+        notify({
+          userId: entry.user_id,
+          type: 'wait_alert',
+          message: `Your wait at ${service.name} is down to about ${minutes} min.` +
+            (suggestion
+              ? ` ${suggestion.serviceName} has about ${suggestion.estimatedWaitMinutes} min right now. You can join instead from the Queue Status page.`
+              : ''),
+          serviceId: service.id,
+          serviceName: service.name,
+        })
+      }
+    } catch (error) {
+      console.error('Smart alert failed.', error)   // an alert problem must never break a queue action
+    }
+  }
+
+  function markAlertIfAlreadyShort(userId, minutes) {
+    if (minutes <= alertMinutes) sql.markAlerted.run(sql.waitingForUser.get(userId).entry_id)
   }
 
   function join(userId, id) {
@@ -205,6 +319,7 @@ export function createQueueService({ db, getService, recordHistory, getUserEmail
     })
 
     const result = myQueue(userId)
+    markAlertIfAlreadyShort(userId, result.entry.estimatedWaitMinutes)
     recordHistory({ userId, serviceId: service.id, serviceName: service.name, outcome: 'Joined queue' })
     notify({
       userId,
@@ -231,6 +346,47 @@ export function createQueueService({ db, getService, recordHistory, getUserEmail
     const service = getService(row.service_id)
     if (next && service) nextInLine(service, next.user_id)
     recordHistory({ userId, serviceId: service?.id ?? row.service_id, serviceName: service?.name ?? null, outcome: 'Left queue' })
+    sendSmartAlerts(row.queue_id, service)
+  }
+
+  // "Join instead": leave the queue I am in and join another service's, saved whole or not at all.
+  // The user goes to the back of the new queue, which is exactly what the suggestion's estimate assumes.
+  function switchTo(userId, id) {
+    const service = requireService(id)
+    if (!isOpen(service)) throw new QueueError(409, 'This queue is closed.')
+
+    let from
+    let next
+    transaction(db, () => {
+      from = sql.waitingForUser.get(userId)
+      if (!from) throw new QueueError(409, 'You are not in a queue.')
+      if (String(from.service_id) === String(service.id)) throw new QueueError(409, 'You are already in this queue.')
+
+      closeEntry(from.queue_id, from, 'canceled')
+      if (from.position === 1) next = sql.firstWaiting.get(from.queue_id)
+
+      const queueId = queueIdFor(service.id, { create: true })
+      const { position } = sql.nextPosition.get(queueId)
+      sql.addEntry.run(queueId, userId, position)
+    })
+
+    const oldService = getService(from.service_id)
+    if (next && oldService) nextInLine(oldService, next.user_id)
+    recordHistory({ userId, serviceId: oldService?.id ?? from.service_id, serviceName: oldService?.name ?? null, outcome: 'Left queue' })
+
+    const result = myQueue(userId)
+    markAlertIfAlreadyShort(userId, result.entry.estimatedWaitMinutes)
+    recordHistory({ userId, serviceId: service.id, serviceName: service.name, outcome: 'Joined queue' })
+    notify({
+      userId,
+      type: 'queue_joined',
+      message: `You switched to ${service.name}. Your position is #${result.entry.position}.`,
+      serviceId: service.id,
+      serviceName: service.name,
+    })
+    if (result.entry.position === 1) nextInLine(service, userId)
+    sendSmartAlerts(from.queue_id, oldService)
+    return result
   }
 
   // ---------- administrator actions ----------
@@ -271,6 +427,7 @@ export function createQueueService({ db, getService, recordHistory, getUserEmail
       serviceName: service.name,
     })
     if (next) nextInLine(service, next.user_id)
+    sendSmartAlerts(queueIdFor(service.id), service)
     return { served: { entryId: served.entry_id, userId: served.user_id } }
   }
 
@@ -295,6 +452,7 @@ export function createQueueService({ db, getService, recordHistory, getUserEmail
       serviceName: service.name,
     })
     if (next) nextInLine(service, next.user_id)
+    sendSmartAlerts(queueIdFor(service.id), service)
   }
 
   // Relative moves ("up one") stay correct even if another admin changed the list meanwhile
@@ -315,11 +473,12 @@ export function createQueueService({ db, getService, recordHistory, getUserEmail
       sql.setEntryPosition.run(neighbour.position, entry.entry_id)
       sql.setEntryPosition.run(entry.position, neighbour.entry_id)
     })
+    sendSmartAlerts(queueIdFor(service.id), service)   // a move up can bring someone under the threshold
     return list(service.id)
   }
 
   return {
-    myQueue, join, leave,
+    myQueue, join, leave, switchTo, estimates,
     list, serveNext, remove, move,
     queueLength: (id) => {
       const service = getService(id)

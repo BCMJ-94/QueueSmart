@@ -6,7 +6,9 @@ import { requireAdministrator } from './authMiddleware.js'
 //
 //   GET    /me                                  my queue entry (or { entry: null })
 //   DELETE /me                                  leave my queue
+//   GET    /estimates                           wait if I joined each service now, plus a shorter-wait suggestion
 //   POST   /:serviceId/join                     join a service's queue
+//   POST   /:serviceId/switch                   "Join instead": leave my queue and join this one in one step
 //
 //   GET    /:serviceId                          administrator: list a queue in order
 //   POST   /:serviceId/serve-next               administrator: serve the first person
@@ -29,9 +31,18 @@ export function createQueueRoutes({ queueService }) {
     response.status(204).end()
   })
 
+  router.get('/estimates', (request, response) => {
+    response.json(queueService.estimates(request.user.id))
+  })
+
   // No body: the signed-in user is the one joining
   router.post('/:serviceId/join', (request, response) => {
     response.status(201).json(queueService.join(request.user.id, request.params.serviceId))
+  })
+
+  // Leaves the current queue and joins this one in a single transaction, so a failed join never costs the user their place
+  router.post('/:serviceId/switch', (request, response) => {
+    response.status(201).json(queueService.switchTo(request.user.id, request.params.serviceId))
   })
 
   // ---------- administrator routes ----------

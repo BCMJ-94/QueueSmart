@@ -8,6 +8,19 @@ import { openDatabase } from '../src/db.js'
 const db = openDatabase(':memory:')
 const authService = createAuthService({ db })
 const app = createApp({ authService, db })
+const { notificationService, historyService } = app.locals
+
+// Queue events create notifications and history through these services (queueService does the same in
+// server.js), so the tests do the same instead of going through an HTTP endpoint.
+function notifyUser(user, type, serviceName = 'Clinic', message) {
+  return notificationService.create({
+    userId: user.user.id, type, serviceId: 'clinic-1',
+    message: message ?? `You're next in line for ${serviceName}. Please get ready.`,
+  })
+}
+function recordHistory(user, outcome) {
+  return historyService.record({ userId: user.user.id, serviceId: 'clinic-1', serviceName: 'Clinic', outcome })
+}
 let server
 let baseUrl
 let userOne
@@ -43,7 +56,7 @@ before(async () => {
   userOne = await register('notifications-one@example.com')
   userTwo = await register('notifications-two@example.com')
 
-  // The activity endpoint stores a service reference, so create a valid service row.
+  // Notifications and history store a service reference, so create a valid service row.
   db.prepare(`INSERT INTO Service (service_id, name, description, duration, priority, status)
     VALUES (?, ?, ?, ?, ?, ?)`)
     .run('clinic-1', 'Clinic', 'General clinic service', 15, 'medium', 'open')
@@ -60,9 +73,8 @@ test('notification and history endpoints reject requests without authentication'
     ['/api/notifications/read-all', 'PATCH'],
     ['/api/notifications/1/read', 'PATCH'],
     ['/api/history', 'GET'],
-    ['/api/activity', 'POST'],
   ]) {
-    const response = await request(path, { method, json: method === 'POST' ? {} : undefined })
+    const response = await request(path, { method })
     assert.equal(response.status, 401, `${method} ${path} should require a token`)
   }
 })
@@ -73,26 +85,31 @@ test('GET notifications returns an empty list and zero unread count initially', 
   assert.deepEqual(await response.json(), { notifications: [], unreadCount: 0 })
 })
 
-test('queue activity creates a notification and history entry for queue_joined', async () => {
-  const response = await request('/api/activity', {
-    method: 'POST',
-    token: userOne.token,
-    json: { type: 'queue_joined', serviceId: 'clinic-1', serviceName: 'Clinic', position: 2 },
-  })
-  assert.equal(response.status, 201)
-  const body = await response.json()
-  assert.equal(body.notification.type, 'queue_joined')
-  assert.equal(body.notification.message, 'You joined Clinic. Your position is #2.')
-  assert.equal(body.notification.read, false)
-  assert.equal(body.notification.serviceId, 'clinic-1')
-  assert.equal(body.history.length, 1)
-  assert.equal(body.history[0].outcome, 'Joined queue')
-  assert.equal(body.history[0].serviceName, 'Clinic')
+test('GET notifications returns the notifications created for the user with their service and unread state', async () => {
+  notifyUser(userOne, 'queue_joined', 'Clinic', 'You joined Clinic. Your position is #2.')
+  recordHistory(userOne, 'Joined queue')
 
   const notifications = await request('/api/notifications', { token: userOne.token })
-  const notificationBody = await notifications.json()
-  assert.equal(notificationBody.notifications.length, 1)
-  assert.equal(notificationBody.unreadCount, 1)
+  const body = await notifications.json()
+  assert.equal(body.notifications.length, 1)
+  assert.equal(body.unreadCount, 1)
+  assert.equal(body.notifications[0].type, 'queue_joined')
+  assert.equal(body.notifications[0].message, 'You joined Clinic. Your position is #2.')
+  assert.equal(body.notifications[0].read, false)
+  assert.equal(body.notifications[0].serviceId, 'clinic-1')
+})
+
+test('the old POST /api/activity endpoint no longer exists', async () => {
+  for (const token of [undefined, userOne.token]) {
+    const response = await request('/api/activity', {
+      method: 'POST', token,
+      json: { type: 'queue_joined', serviceId: 'clinic-1', serviceName: 'Clinic', position: 2 },
+    })
+    assert.equal(response.status, 404)
+    assert.equal((await response.json()).message, 'Not found.')
+  }
+  const after = await request('/api/notifications', { token: userOne.token })
+  assert.equal((await after.json()).notifications.length, 1)   // nothing was created
 })
 
 test('GET history returns only the authenticated user activity', async () => {
@@ -108,12 +125,7 @@ test('GET history returns only the authenticated user activity', async () => {
 })
 
 test('a user cannot read or mark another user notification as read', async () => {
-  const created = await request('/api/activity', {
-    method: 'POST',
-    token: userOne.token,
-    json: { type: 'next_in_line', serviceId: 'clinic-1', serviceName: 'Clinic' },
-  })
-  const { notification } = await created.json()
+  const notification = notifyUser(userOne, 'next_in_line')
 
   const forbiddenRead = await request(`/api/notifications/${notification.id}/read`, {
     method: 'PATCH', token: userTwo.token,
@@ -126,11 +138,7 @@ test('a user cannot read or mark another user notification as read', async () =>
 })
 
 test('PATCH notification read marks one notification as read and updates unread count', async () => {
-  const created = await request('/api/activity', {
-    method: 'POST', token: userTwo.token,
-    json: { type: 'next_in_line', serviceId: 'clinic-1', serviceName: 'Clinic' },
-  })
-  const { notification } = await created.json()
+  const notification = notifyUser(userTwo, 'next_in_line')
 
   const marked = await request(`/api/notifications/${notification.id}/read`, {
     method: 'PATCH', token: userTwo.token,
@@ -145,13 +153,7 @@ test('PATCH notification read marks one notification as read and updates unread 
 test('PATCH read-all marks every notification for the current user only', async () => {
   // Create unread notifications for both users here so this test does not depend on
   // what earlier tests left behind (user two's earlier notification is already read).
-  for (const token of [userOne.token, userTwo.token]) {
-    const created = await request('/api/activity', {
-      method: 'POST', token,
-      json: { type: 'next_in_line', serviceId: 'clinic-1', serviceName: 'Clinic' },
-    })
-    assert.equal(created.status, 201)
-  }
+  for (const user of [userOne, userTwo]) notifyUser(user, 'next_in_line')
   const response = await request('/api/notifications/read-all', {
     method: 'PATCH', token: userOne.token,
   })
@@ -163,62 +165,6 @@ test('PATCH read-all marks every notification for the current user only', async 
   // Reading all notifications for user one must not change user two's unread count.
   const other = await request('/api/notifications', { token: userTwo.token })
   assert.equal((await other.json()).unreadCount, 1)
-})
-
-test('activity endpoint validates type, service details, and queue position', async () => {
-  const invalidType = await request('/api/activity', {
-    method: 'POST', token: userOne.token,
-    json: { type: 'unknown', serviceId: 'clinic-1', serviceName: 'Clinic' },
-  })
-  assert.equal(invalidType.status, 400)
-  assert.equal((await invalidType.json()).message, 'Unsupported queue activity type.')
-
-  for (const json of [
-    { type: 'served', serviceId: null, serviceName: 'Clinic' },
-    { type: 'served', serviceId: '', serviceName: 'Clinic' },
-    { type: 'served', serviceId: 'clinic-1' },
-    { type: 'served', serviceId: 'clinic-1', serviceName: '   ' },
-    { type: 'served', serviceId: 'clinic-1', serviceName: 'x'.repeat(101) },
-  ]) {
-    const response = await request('/api/activity', { method: 'POST', token: userOne.token, json })
-    assert.equal(response.status, 400)
-    assert.equal((await response.json()).message, 'A valid serviceId and serviceName are required.')
-  }
-
-  for (const position of [undefined, 0, -1, 1.5, '1']) {
-    const json = { type: 'queue_joined', serviceId: 'clinic-1', serviceName: 'Clinic' }
-    if (position !== undefined) json.position = position
-    const response = await request('/api/activity', { method: 'POST', token: userOne.token, json })
-    assert.equal(response.status, 400)
-    assert.equal((await response.json()).message, 'A valid queue position is required for queue_joined.')
-  }
-})
-
-test('queue_left and served activities add history with the matching outcome', async () => {
-  for (const [type, outcome] of [['queue_left', 'Left queue'], ['served', 'Served']]) {
-    const response = await request('/api/activity', {
-      method: 'POST', token: userTwo.token,
-      json: { type, serviceId: 'clinic-1', serviceName: 'Clinic' },
-    })
-    assert.equal(response.status, 201)
-    const body = await response.json()
-    assert.equal(body.notification.type, type)
-    assert.equal(body.history[0].outcome, outcome)
-  }
-})
-
-test('next_in_line creates a notification but does not add a history entry', async () => {
-  const beforeHistory = await request('/api/history', { token: userTwo.token })
-  const beforeCount = (await beforeHistory.json()).history.length
-
-  const response = await request('/api/activity', {
-    method: 'POST', token: userTwo.token,
-    json: { type: 'next_in_line', serviceId: 'clinic-1', serviceName: 'Clinic' },
-  })
-  assert.equal(response.status, 201)
-  const body = await response.json()
-  assert.match(body.notification.message, /You're next in line/)
-  assert.equal(body.history.length, beforeCount)
 })
 
 test('marking a nonexistent notification as read returns 404', async () => {

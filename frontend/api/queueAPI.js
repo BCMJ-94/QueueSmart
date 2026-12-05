@@ -50,6 +50,8 @@ const queueApi = {
   myQueue:     ()          => api('/api/queues/me'),                                   // { entry: null } or { entry: {...} }
   join:        (serviceId) => api(`/api/queues/${serviceId}/join`, { method: 'POST' }),
   leave:       ()          => api('/api/queues/me', { method: 'DELETE' }),
+  estimates:   ()          => api('/api/queues/estimates'),                            // { services: [{ serviceId, waiting, estimatedWaitMinutes, suggestion, ... }] }
+  switchTo:    (serviceId) => api(`/api/queues/${serviceId}/switch`, { method: 'POST' }),   // "Join instead": leave my queue and join this one
 
   // admin
   listQueue:   (serviceId) => api(`/api/queues/${serviceId}`),

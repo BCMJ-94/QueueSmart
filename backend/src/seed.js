@@ -49,17 +49,17 @@ export function seedDemoData(db, { now = new Date() } = {}) {
   for (const service of DEMO_SERVICES) addService.run(service.id, service.name, service.description, service.duration, service.priority, service.status)
 
   const addQueue = db.prepare('INSERT INTO Queue (service_id,status) VALUES (?,?)')
-  // Member 3 may add nullable served_at / left_at columns. Populate them when present,
-  // while remaining compatible with the original schema.
+  // served_at is set when someone is served and closed_at when they stop waiting for any reason (served or
+  // left); the historical wait estimates read them. Older databases without the columns still seed fine.
   const entryColumns = db.prepare('PRAGMA table_info(QueueEntry)').all().map(column => column.name)
   const hasServedAt = entryColumns.includes('served_at')
-  const hasLeftAt = entryColumns.includes('left_at')
-  const insertColumns = ['queue_id', 'user_id', 'position', 'join_time', 'status', ...(hasServedAt ? ['served_at'] : []), ...(hasLeftAt ? ['left_at'] : [])]
+  const hasClosedAt = entryColumns.includes('closed_at')
+  const insertColumns = ['queue_id', 'user_id', 'position', 'join_time', 'status', ...(hasServedAt ? ['served_at'] : []), ...(hasClosedAt ? ['closed_at'] : [])]
   const addEntry = db.prepare(`INSERT INTO QueueEntry (${insertColumns.join(',')}) VALUES (${insertColumns.map(() => '?').join(',')})`)
   const insertEntry = ({ queueId, userId, position, joinedAt, status, finishedAt = null }) => {
     const values = [queueId, userId, position, joinedAt, status]
     if (hasServedAt) values.push(status === 'served' ? finishedAt : null)
-    if (hasLeftAt) values.push(status === 'canceled' ? finishedAt : null)
+    if (hasClosedAt) values.push(status === 'waiting' ? null : finishedAt)
     addEntry.run(...values)
   }
   const addHistory = db.prepare(`INSERT INTO History (user_id,service_id,service_name,outcome,occurred_at)

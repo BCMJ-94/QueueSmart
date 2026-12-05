@@ -33,6 +33,7 @@ const queueService = createQueueService({
   db,
   estimateWait: waitTimeService?.estimate,
   getService: (id) => serviceService.getById(id) ?? undefined,
+  listServices: () => serviceService.list(),
   recordHistory: (event) => historyService.record(event),
   getUserEmail: (userId) => authService.getUserById(userId)?.email,
   notify: (event) => notificationService.create(event),

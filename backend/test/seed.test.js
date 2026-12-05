@@ -19,12 +19,14 @@ test('demo seed creates reportable users, services and queue history', () => {
   } finally { db.close() }
 })
 
-test('demo seed fills optional smart-wait timestamps when those columns exist', () => {
+test('demo seed fills served_at for served visits and closed_at for every finished visit', () => {
   const db = openDatabase(':memory:')
   try {
-    db.exec('ALTER TABLE QueueEntry ADD COLUMN served_at TEXT; ALTER TABLE QueueEntry ADD COLUMN left_at TEXT;')
     seedDemoData(db, { now: new Date('2026-12-02T12:00:00.000Z') })
-    assert.ok(db.prepare('SELECT COUNT(*) AS n FROM QueueEntry WHERE served_at IS NOT NULL').get().n > 0)
-    assert.ok(db.prepare('SELECT COUNT(*) AS n FROM QueueEntry WHERE left_at IS NOT NULL').get().n > 0)
+    const count = (where) => db.prepare(`SELECT COUNT(*) AS n FROM QueueEntry WHERE ${where}`).get().n
+    assert.ok(count("status = 'served'") > 0 && count("status = 'canceled'") > 0)
+    assert.equal(count("status = 'served' AND (served_at IS NULL OR closed_at IS NULL)"), 0)
+    assert.equal(count("status = 'canceled' AND (served_at IS NOT NULL OR closed_at IS NULL)"), 0)
+    assert.equal(count("status = 'waiting' AND (served_at IS NOT NULL OR closed_at IS NOT NULL)"), 0)
   } finally { db.close() }
 })

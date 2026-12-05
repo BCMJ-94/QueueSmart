@@ -41,6 +41,8 @@ table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:9px;bord
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.sp{flex:1}
 #bell{position:relative}
 #bell i{position:absolute;top:-6px;right:-4px;background:var(--er);color:#fff;border-radius:99px;font-size:11px;padding:1px 6px;font-style:normal}
+.suggest{margin-top:8px;padding:10px 14px;border:2px dashed var(--mint);border-radius:16px;background:#7fd8b822}
+.suggest .btn{margin-left:6px;padding:4px 12px}
 #toast{position:fixed;bottom:20px;right:20px;background:var(--pr);color:#fff;padding:11px 18px;border-radius:99px;display:none;box-shadow:var(--sh)}
 .auth{max-width:390px;margin:50px auto;text-align:center}.auth form{text-align:left}
 .tabs{display:flex;gap:8px;justify-content:center;margin-bottom:8px}
@@ -85,7 +87,8 @@ const S = {
   view: 'login',       // which screen is showing
   auth: 'login',       // login/register tab
   my: null,            // id of the service the user is queued in
-  myEntry: null,       // the API's queue entry for the user (position and wait estimate)
+  myEntry: null,       // the API's queue entry for the user (position, wait estimate and shorter-wait suggestion)
+  est: {},             // service id -> { waiting, estimatedWaitMinutes, estimateRange, suggestion } from /api/queues/estimates
   showN: false,        // is the notification panel open?
   unread: 0,           // unread notification count
   qsel: 1,             // service selected in Queue Management
@@ -132,6 +135,21 @@ async function loadServices({ rerender = true } = {}) {
   }
 }
 
+// ---------- ADMIN QUEUE MANAGEMENT: read one service's real queue from the API ----------
+// entries: [{ entryId, position, email }] in queue order. s.q keeps just the emails for the table.
+function applyQueue(s, entries){
+  if(!s) return;
+  s.entries = entries || [];
+  s.q = s.entries.map(e => e.email);
+}
+async function loadQueue(id){
+  const s = svc(id);
+  if(!s) return;
+  const { entries } = await queueApi.listQueue(id);        // GET /api/queues/:id (administrators only)
+  applyQueue(s, entries);
+}
+function fail(err){ toast(err && err.status ? err.message : 'Cannot reach the server.'); }
+
 const pos = s => s.q.indexOf('You') + 1;
 const today = () => new Date().toISOString().slice(0, 10);
 
@@ -148,17 +166,64 @@ function waitText(position, perPerson){
 }
 function escapeHtml(value){ return String(value ?? '').replace(/[&<>\"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c])); }
 async function toggleNotifications(){ S.showN = !S.showN; if(S.showN){ await loadNotifications(); } render(); }
-function toast(m){ const t = $('#toast'); t.textContent = m; t.style.display = 'block'; setTimeout(() => t.style.display = 'none', 2500); }
+let toastTimer = null;
+function toast(m, ms = 2500){ const t = $('#toast'); t.textContent = m; t.style.display = 'block'; clearTimeout(toastTimer); toastTimer = setTimeout(() => t.style.display = 'none', ms); }
 function notify(m){ toast(m); }
-async function recordQueueActivity(type, service, position){
- try {
-   await api('/api/activity', {method:'POST', body:{type, serviceId:String(service.id), serviceName:service.name, ...(position ? {position} : {})}});
-   await Promise.all([loadNotifications(), loadHistory()]);
- } catch(err) { toast('Could not save queue activity: ' + err.message); }
+
+// ---------- SMART ALERT + "JOIN INSTEAD" ----------
+// The backend sends the alert itself (a "wait_alert" notification, once, when the wait drops to about
+// 10 minutes). The page only has to notice new ones, so it re-reads the queue every 15 seconds.
+let pollTimer = null;
+function startPolling(){ stopPolling(); pollTimer = setInterval(pollQueue, 15000); }
+function stopPolling(){ if(pollTimer) clearInterval(pollTimer); pollTimer = null; }
+async function pollQueue(){
+  if(S.role !== 'user' || !S.token) return;
+  const seen = new Set(S.notes.map(n => n.id));
+  await refreshQueue();
+  await loadNotifications();                         // also redraws the screen
+  const fresh = S.notes.find(n => n.type === 'wait_alert' && !n.read && !seen.has(n.id));
+  if(fresh) toast('⏰ ' + fresh.message, 8000);
+}
+// Re-reads my queue entry (position, estimate, suggestion) and every service's current wait
+async function refreshQueue(){
+  if(S.role !== 'user' || !S.token) return;
+  try {
+    const { entry } = await queueApi.myQueue();
+    S.my = entry ? entry.serviceId : null;
+    S.myEntry = entry ?? null;
+    await loadEstimates();
+  } catch (_) { /* keep what is on screen; the next refresh will try again */ }
+}
+// Every service's current wait and number of people waiting (works for administrators too)
+async function loadEstimates(){
+  const { services } = await queueApi.estimates();
+  S.est = Object.fromEntries((services || []).map(e => [e.serviceId, e]));
+}
+// "Try Walk-in: about 5 min (10 min faster)  [Join instead]". Null when nothing is worth suggesting.
+function suggestionHtml(sug){
+  if(!sug) return '';
+  const leaving = S.my ? ' <span class="mu">You will leave your current spot.</span>' : '';
+  return `<div class="suggest">💡 <b>${escapeHtml(sug.serviceName)}</b> has about <b>${sug.estimatedWaitMinutes} min</b> wait right now `
+    + `<span class="mu">(${sug.savingMinutes} min faster, ${sug.waiting} waiting)</span>`
+    + `<button class="btn p" onclick="joinInstead('${escapeHtml(sug.serviceId)}')">Join instead</button>${leaving}</div>`;
+}
+// Joins the suggested service; if I am already in a queue, leaves it and joins in one server call
+async function joinInstead(id){
+  if(!S.my){ await join(id); return; }
+  try {
+    const { entry } = await queueApi.switchTo(id);
+    S.my = entry.serviceId;
+    S.myEntry = entry;
+    await Promise.all([refreshQueue(), loadNotifications(), loadHistory()]);
+    toast('Switched to ' + entry.serviceName + '. Position #' + entry.position);
+  } catch(err){
+    toast(err.status ? err.message : 'Cannot reach the server.');
+  }
+  render();
 }
 
 // ---------- NAVIGATION ----------
-function go(v){ S.view = v; S.showN = false; if(S.role === 'admin' && ['adash', 'svcm', 'reports'].includes(v)) { loadServices({rerender:false}).then(() => { if(S.view === v) render(); }); }; if(v === 'hist') loadHistory(); if(v === 'reports') loadReport(); render(); }
+function go(v){ S.view = v; S.showN = false; if(S.role === 'admin' && ['adash', 'svcm', 'reports'].includes(v)) { loadServices({rerender:false}).then(() => { if(S.view === v) render(); }); }; if(v === 'hist') loadHistory(); if(v === 'reports') loadReport(); if(S.role === 'admin' && ['adash', 'qm'].includes(v)) loadEstimates().then(() => { if(S.view === v) render(); }).catch(() => {}); if(S.role === 'admin' && v === 'qm') loadServices({rerender:false}).then(() => loadQueue(S.qsel)).catch(fail).then(() => { if(S.view === 'qm') render(); }); if(S.role === 'user' && ['dash', 'join', 'status'].includes(v)) refreshQueue().then(() => { if(S.view === v) render(); }); render(); }
 async function loadNotifications(){ if(!S.token) return; try { const data = await api('/api/notifications'); S.notes = data.notifications || []; S.unread = data.unreadCount ?? S.notes.filter(n => !n.read).length; if(S.role) render(); } catch(err){ toast('Could not load notifications.'); } }
 async function loadHistory(){ if(!S.token) return; try { const data = await api('/api/history'); S.hist = (data.history || []).map(h => ({ d: new Date(h.occurredAt).toLocaleString(), s: h.serviceName || `Service ${h.serviceId}`, o: h.outcome })); if(S.role && S.view === 'hist') render(); } catch(err){ toast('Could not load history.'); } }
 async function markNotificationsRead(){ try { await api('/api/notifications/read-all', {method:'PATCH'}); S.notes = S.notes.map(n => ({...n, read:true})); S.unread = 0; } catch(err){ toast('Could not update notifications.'); } }
@@ -221,6 +286,10 @@ async function doAuth(){
        S.my = entry ? entry.serviceId : null;
        S.myEntry = entry ?? null;
      } catch (_) { S.my = null; }
+     await refreshQueue();
+     startPolling();
+   } else {
+     try { await loadEstimates(); } catch (_) { /* the dashboard falls back to 0 */ }
    }
    if(reg) toast('Account created ✨');
    render();
@@ -236,7 +305,7 @@ async function doAuth(){
 // Ends the session on the backend, then returns to the login screen
 async function logout(){
  try { await api('/api/auth/logout', { method: 'POST' }); } catch(err){ /* already logged out on the server */ }
- S.role = null; S.email = ''; S.token = null; S.view = 'login'; S.notes = []; S.hist = []; S.unread = 0; render();
+ stopPolling(); S.role = null; S.email = ''; S.token = null; S.view = 'login'; S.notes = []; S.hist = []; S.unread = 0; S.my = null; S.myEntry = null; S.est = {}; render();
 }
 
 // ---------- ADMIN REPORTS ----------
@@ -316,21 +385,27 @@ const V = {
      ${S.svcs.map(s => `<tr><td>${s.name}</td><td>${s.q.length}</td><td>${s.q.length * s.dur} min</td><td class="${s.open?'open':''}">${s.open?'Open':'Closed'}</td></tr>`).join('')}</table></div>`; },
  // USER: pick a service, see estimated wait, join or leave
  join(){ return `<h2>Join a Queue 🎟️</h2>` + S.svcs.map(s => {
-     const inq = S.my == s.id;
-     const est = inq ? (pos(s) * s.dur) : (s.q.length + 1) * s.dur;      // wait if you join now / your current wait
+     const inq = S.my == s.id, e = S.est[s.id];
+     // wait if you join now / your current wait; the server's numbers when we have them
+     const est = e ? e.estimatedWaitMinutes : inq ? (pos(s) * s.dur) : (s.q.length + 1) * s.dur;
+     const waiting = e ? e.waiting : s.q.length;
+     const range = e && Array.isArray(e.estimateRange) && e.estimateRange[0] < e.estimateRange[1]
+       ? ` <span class="mu">(${e.estimateRange[0]}–${e.estimateRange[1]} min)</span>` : '';
      return `<div class="card row"><div class="sp">
 <h3>${s.name} <span class="badge ${s.pri}">${s.pri}</span></h3>
 <div class="mu">${s.desc} · ${s.dur} min each</div>
-<div>Estimated wait: <b>${est} min</b> (${s.q.length} waiting)</div></div>
+<div>Estimated wait: <b>${est} min</b>${range} (${waiting} waiting)</div>
+       ${s.open || inq ? suggestionHtml(e?.suggestion) : ''}</div>
        ${inq ? `<button class="btn d" onclick="leave()">Leave queue</button>`
              : `<button class="btn p" ${!s.open || S.my ? 'disabled' : ''} onclick="join('${s.id}')">${s.open ? 'Join' : 'Closed'}</button>`}
-</div>`; }).join('') + (S.my ? '<p class="mu">You can only be in one queue at a time.</p>' : ''); },
+</div>`; }).join('') + (S.my ? '<p class="mu">You can only be in one queue at a time. Use "Join instead" to switch.</p>' : ''); },
  // USER: current position, wait time, status (waiting / almost ready)
  status(){
    if(!S.my) return `<h2>Queue Status ⏳</h2><div class="card">You are not in a queue. <button class="btn p" onclick="go('join')">Join one</button></div>`;
-   const s = svc(S.my), p = pos(s), st = p == 1 ? ['Almost ready 💛','medium'] : ['Waiting 💤',''];
+   const s = svc(S.my), p = S.myEntry?.position ?? pos(s), st = p == 1 ? ['Almost ready 💛','medium'] : ['Waiting 💤',''];
    return `<h2>Queue Status ⏳</h2><div class="card"><h3>${s.name}</h3><div class="big">#${p}</div>
 <p>Estimated wait: ${waitText(p, s.dur)}</p>
+${suggestionHtml(S.myEntry?.suggestion)}
 <p>Status: <span class="badge ${st[1]}">${st[0]}</span></p>
 <p class="mu">Waiting → Almost ready → Served</p>
 <button class="btn p" onclick="serve('${s.id}')">Simulate: serve next</button>
@@ -339,7 +414,7 @@ const V = {
  hist(){ return `<h2>History 📖</h2><div class="card">${S.hist.length ? `<table><tr><th>Date</th><th>Service</th><th>Outcome</th></tr>${S.hist.map(h => `<tr><td>${escapeHtml(h.d)}</td><td>${escapeHtml(h.s)}</td><td>${escapeHtml(h.o)}</td></tr>`).join('')}</table>` : '<p class="mu">No queue history yet. Your completed or cancelled queue visits will appear here.</p>'}<button class="btn" onclick="loadHistory()">Refresh</button></div>`; },
  // ADMIN: services, queue lengths, open/close quick action
  adash(){ return `<h2>Admin Dashboard 🏠</h2><div class="card"><table><tr><th>Service</th><th>Queue length</th><th>Status</th><th>Action</th></tr>
-   ${S.svcs.map(s => `<tr><td>${s.name}</td><td>${s.q.length}</td><td class="${s.open?'open':''}">${s.open?'Open':'Closed'}</td>
+   ${S.svcs.map(s => `<tr><td>${s.name}</td><td>${S.est[s.id]?.waiting ?? s.q.length}</td><td class="${s.open?'open':''}">${s.open?'Open':'Closed'}</td>
 <td><button class="btn" onclick="tog('${s.id}')">${s.open?'Close':'Open'} queue</button></td></tr>`).join('')}</table></div>`; },
  // ADMIN: create / edit services (with validation in saveSvc)
  svcm(){
@@ -348,7 +423,8 @@ const V = {
 <div class="card"><table><tr><th>Service</th><th>Duration</th><th>Priority</th><th>Status</th><th></th></tr>
      ${S.svcs.map(s => `<tr><td>${escapeHtml(s.name)}</td><td>${s.dur} min</td><td class="${s.pri}">${escapeHtml(s.pri)}</td>
     <td class="${s.open ? 'open' : ''}"> ${s.open ? 'Open' : 'Closed'}</td>
-<td><button class="btn" onclick="editSvc('${s.id}');render()">Edit</button></td></tr>`).join('')}</table></div>
+<td><button class="btn" onclick="editSvc('${s.id}');render()">Edit</button>
+<button class="btn" onclick="tog('${s.id}')">${s.open ? 'Close' : 'Open'} queue</button></td></tr>`).join('')}</table></div>
 <div class="card"><h3>${e.id ? 'Edit' : 'Create'} service</h3>
 <!-- plain <div>, not <form>, for the same sandboxed-iframe reason as the login screen -->
 <div>
@@ -376,11 +452,14 @@ ${S.reportError ? `<p class="err">${escapeHtml(S.reportError)}</p>` : ''}
  // ADMIN: view one service's queue, reorder / remove / serve next (UI only)
  qm(){
    const s = svc(S.qsel);
+   if(!s) return `<h2>Queue Management 📋</h2><div class="card"><p class="mu">No services yet. Create one on the Services screen.</p></div>`;
    return `<h2>Queue Management 📋</h2><div class="card">
-<div class="row"><select style="width:auto" onchange="S.qsel=+this.value;render()">
+<div class="row"><select style="width:auto" onchange="S.qsel=this.value;loadQueue(S.qsel).catch(fail).then(render)">
        ${S.svcs.map(x => `<option value="${x.id}" ${x.id==S.qsel?'selected':''}>${x.name}</option>`).join('')}</select>
-<span class="sp"></span><button class="btn p" ${s.q.length ? '' : 'disabled'} onclick="serve('${s.id}')">Serve next</button></div>
-     ${s.q.length ? `<table>${s.q.map((n,i) => `<tr><td>${i+1}</td><td>${n}</td><td>
+<span class="sp"></span><span class="${s.open ? 'open' : ''}">${s.open ? 'Open' : 'Closed'}</span>
+<button class="btn" onclick="tog('${s.id}')">${s.open ? 'Close' : 'Open'} queue</button>
+<button class="btn p" ${s.q.length ? '' : 'disabled'} onclick="serve('${s.id}')">Serve next</button></div>
+     ${s.q.length ? `<table>${s.q.map((n,i) => `<tr><td>${i+1}</td><td>${escapeHtml(n)}</td><td>
 <button class="btn" ${i ? '' : 'disabled'} onclick="mv(${i},-1)">↑</button>
 <button class="btn" ${i < s.q.length-1 ? '' : 'disabled'} onclick="mv(${i},1)">↓</button>
 <button class="btn d" onclick="rm(${i})">Remove</button></td></tr>`).join('')}</table>` : '<p class="mu">Queue is empty 🌙</p>'}
@@ -396,7 +475,8 @@ async function join(id){
     S.myEntry = entry;
     S.q = S.q.filter(n => n !== 'You');
     S.q.splice(entry.position - 1, 0, 'You');
-    await Promise.all([loadNotifications(), loadHistory()]);
+    await Promise.all([refreshQueue(), loadNotifications(), loadHistory()]);
+    S.myEntry = S.myEntry ?? entry;
     toast('You joined ' + entry.serviceName + '. Position #' + entry.position);
   } catch(err){
     toast(err.status ? err.message : 'Cannot reach the server.');
@@ -410,7 +490,7 @@ async function leave(){
     S.my = null;
     S.myEntry = null;
     S.q = S.q.filter(n => n !== 'You');
-    await Promise.all([loadNotifications(), loadHistory()]);
+    await Promise.all([refreshQueue(), loadNotifications(), loadHistory()]);
     toast('You left the queue');
   } catch(err) {
     toast(err.status ? err.message : 'Cannot reach the server.');
